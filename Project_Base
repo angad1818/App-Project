@@ -1,0 +1,110 @@
+import type { Express } from "express";
+import type { Server } from "http";
+import { storage } from "./storage";
+import { api } from "@shared/routes";
+import multer from "multer";
+import OpenAI from "openai";
+import { createRequire } from "module";
+
+const require = createRequire(import.meta.url);
+const pdf = require("pdf-parse");
+
+const openai = new OpenAI({
+  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
+  baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+});
+
+const upload = multer({ 
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10MB limit
+  }
+});
+
+export async function registerRoutes(
+  httpServer: Server,
+  app: Express
+): Promise<Server> {
+  
+  app.post(api.uploads.create.path, upload.single('file'), async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ message: "No file uploaded" });
+      }
+
+      if (req.file.mimetype !== 'application/pdf') {
+        return res.status(400).json({ message: "Only PDF files are supported" });
+      }
+
+      const buffer = req.file.buffer;
+      const data = await pdf(buffer);
+      const textContent = data.text;
+
+      if (!textContent || textContent.trim().length === 0) {
+        return res.status(400).json({ message: "Could not extract text from this PDF" });
+      }
+
+      const upload = await storage.createUpload({
+        filename: req.file.originalname,
+        content: textContent.trim(),
+        summary: null,
+      });
+
+      // Generate summary in the background
+      (async () => {
+        try {
+          const response = await openai.chat.completions.create({
+            model: "gpt-4o-mini",
+            messages: [
+              {
+                role: "system",
+                content: "You are a helpful assistant that summarizes PDF content for comprehension checks. Provide a concise, bulleted summary of the main points.",
+              },
+              {
+                role: "user",
+                content: `Please summarize the following text from a PDF document:\n\n${textContent.slice(0, 15000)}`,
+              },
+            ],
+          });
+
+          const summary = response.choices[0].message.content;
+          if (summary) {
+            await storage.updateUploadSummary(upload.id, summary);
+          }
+        } catch (error) {
+          console.error("Error generating summary:", error);
+        }
+      })();
+
+      res.status(201).json(upload);
+    } catch (err) {
+      console.error('Upload error:', err);
+      res.status(500).json({ message: "Failed to process PDF file" });
+    }
+  });
+
+  app.get(api.uploads.get.path, async (req, res) => {
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) {
+      return res.status(404).json({ message: "Invalid ID" });
+    }
+
+    const upload = await storage.getUpload(id);
+    if (!upload) {
+      return res.status(404).json({ message: "Upload not found" });
+    }
+
+    res.json(upload);
+  });
+
+  // Seed data
+  const existing = await storage.getUpload(1);
+  if (!existing) {
+    await storage.createUpload({
+      filename: "Welcome-Demo.pdf",
+      content: "Welcome to your new Speed Reader! This is a demo text to show you how Rapid Serial Visual Presentation works. By focusing on the red letter in the center, your eyes don't have to move, allowing you to read much faster. Try adjusting the speed using the slider below. You can upload your own PDF files to read them in this format. Enjoy reading!"
+    });
+  }
+
+  return httpServer;
+}
